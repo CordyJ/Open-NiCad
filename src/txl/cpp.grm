@@ -1,0 +1,2893 @@
+% TXL C++ Basis Grammar
+% Version 1.0, January 2027
+
+% Author: Imran Rahman Ifty
+% Khulna University, January 2027
+
+% ISO C++98 through C++23, plus Gnu, Clang and Microsoft extensions, and tolerance for
+% unexpanded macros and preprocessor directives.
+
+% Written in the style of the TXL C 2018 Basis Grammar, and using the same nonterminal names 
+% wherever the two languages share a concept, so that NiCad plugins and TXL rules for C carry 
+% over with little change.
+
+% Parts are derived from the TXL C 2018 Basis Grammar, 
+% Copyright 1994-2024 James R. Cordy, Andrew J. Malton and Christopher Dahn
+
+% Redistribution and use in source and binary forms, with or without
+% modification, are permitted provided that the following conditions are met:
+%
+%    Redistributions of source code must retain the above copyright notice, 
+%    this list of conditions and the following disclaimer.
+%    Redistributions in binary form must reproduce the above copyright notice,
+%    this list of conditions and the following disclaimer in the documentation
+%    and/or other materials provided with the distribution.
+%
+%    THIS SOFTWARE IS PROVIDED "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+%    INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY
+%    AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+%    AUTHORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY,
+%    OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+%    SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+%    INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+%    CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+%    ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+%    POSSIBILITY OF SUCH DAMAGE.
+
+% Validated on 29,771 source files of 27 open source systems, including Abseil, Asio, Bitcoin, Catch2, 
+% Electron, Folly, Godot, GoogleTest, Kate, MSVC STL, Notepad++, OpenCV, Protobuf, Range-v3 and Tesseract.
+
+% Design notes
+%
+% 1. C++ cannot be parsed without a symbol table, so this grammar resolves the well known
+%    ambiguities with lookahead ([see], [not]) and order of alternatives.  The choices are:
+%
+%      a * b;  a & b;  T x(y);     declarations
+%      f(x);   ns::f(x);           calls, never declarations of a parenthesized name
+%      a < b > ...                 template arguments if what follows the '>' can't be an
+%                                  operand, or if it's ( or [ or a sign and the arguments have 
+%                                  no && or || in them (so that  i < n && j > (k)  compares)
+%      (T) x   (T) (x)             casts if T can be a type and what follows can be an operand
+%      (a) - b   (a) * b           arithmetic, unless the type is obvious: (int) -b, (T *) *b
+%
+% 2. TXL backtracks without limit by default, which for a language as ambiguous as C++ can make 
+%    one syntax error take minutes.  The fence [!] is used after every complete declaration, 
+%    statement and member to commit to it, so that parsing stays linear in practice.
+%
+% 3. '>>' and '>>=' are not compound tokens, so that nested template argument lists close 
+%    properly.  They are put together in [shift_operator] and [assignment_operator].
+
+% Comment out this line to ignore preprocessor directives instead of parsing them
+#define PREPROCESSOR
+
+% Comment out this line to disallow Gnu, Clang and Microsoft extensions
+#define GNU
+
+% Comment out this line to disallow unexpanded macros
+#define MACROS
+
+% Uncomment this line to use robust parsing extensions. Anything that can't be parsed is accepted 
+% as an [unknown_declaration_or_statement] up to the next ; or } instead of failing the whole file.
+% #define ROBUST
+
+
+% ===== Lexical properties of C++ =====
+
+% $ and _ are allowed in identifiers, the string escape character is backslash, 
+% and wide source lines are allowed in output
+#pragma -idchars '$_' -esc '\\' -width 32767
+
+comments
+    //
+    /* */
+end comments
+
+% Ignore line continuation characters
+tokens
+    ignore      ...
+            |   "\\\n"
+            |   "\\\r\n"
+            |   ""
+end tokens
+
+% Identifiers can have universal character names, and any non-ASCII (UTF-8 or Latin-1) characters,
+% which are those that are not one of the ASCII ones listed here
+tokens
+    id      "[\a_$(\\u)(\\U)(#[\a\d_$ \t\n\r!\"\#%&'\(\)\*\+,-./:;<=>\?@\[\\\]^`{|}~])][\i(\\u)(\\U)(#[\a\d_$ \t\n\r!\"\#%&'\(\)\*\+,-./:;<=>\?@\[\\\]^`{|}~])]*"
+end tokens
+
+% Byte order marks are not identifiers
+tokens
+    comment ... 
+        |   "﻿"
+end tokens
+
+% User-defined tokens are tried in order, before any of the predefined ones
+tokens
+    % Raw strings - the closing delimiter is taken to be the first  )delimiter"  of any spelling
+    rawstringlit        "[(u8)uUL]?R\"\(#(\)\")*\)\"[\a_]?\i*"
+                    |   "[(u8)uUL]?R\"\i+\(#(\)\i+\")*\)\i+\"[\a_]?\i*"
+                    |   "[(u8)uUL]?R\"#[\(\)\"\\ ]+\(#(\)#[\(\)\"\\ ]+\")*\)#[\(\)\"\\ ]+\"[\a_]?\i*"
+
+    % Strings and characters with an encoding prefix and / or a user-defined suffix
+    prefixedstringlit   "[(u8)uUL]\"[(\\\c)#[\"\\]]*\"[\a_]?\i*"
+    suffixedstringlit   "\"[(\\\c)#[\"\\]]*\"[\a_]\i*"
+    prefixedcharlit     "[(u8)uUL]'[(\\\c)#['\\]]*'[\a_]?\i*"
+    suffixedcharlit     "'[(\\\c)#['\\]]*'[\a_]\i*"
+
+    % Numbers, all with optional digit separators and built in or user-defined suffixes
+    hexfloatnumber      "0[xX][\dabcdefABCDEF']*.[\dabcdefABCDEF']*[pP][+-]?\d+[\a_]?\i*"
+                    |   "0[xX][\dabcdefABCDEF']+[pP][+-]?\d+[\a_]?\i*"
+    hexnumber           "0[xX][\dabcdefABCDEF][(\d)abcdefABCDEF('[\dabcdefABCDEF])]*[\a_]?\i*"
+    binnumber           "0[bB][01][01']*[\a_]?\i*"
+    floatingnumber      "\d[\d('\d)]*.\d[\d('\d)]*([eE][+-]?\d[\d('\d)]*)?[\a_]?\i*"
+                    |   "\d[\d('\d)]*.[eE][+-]?\d[\d('\d)]*[\a_]?\i*"
+                    |   "\d[\d('\d)]*.[fFlL]?#\:[.\i]"
+                    |   "\d[\d('\d)]*[eE][+-]?\d[\d('\d)]*[\a_]?\i*"
+                    |   "\d[\d('\d)]*[fF]#\:\i"
+    dotfloatingnumber   ".\d[\d('\d)]*([eE][+-]?\d[\d('\d)]*)?[\a_]?\i*"
+    suffixednumber      "\d[\d('\d)]*[\a_]\i*"
+
+    separatednumber     "\d+'\d[\d('\d)]*"
+
+    % Plain decimal and octal integers are default [number], which must not be overridden, 
+    % so that  1.0  can still be used in TXL rules
+end tokens
+
+% Handle preprocessor directives in input.  When we're parsing, we really should be
+% processing preprocessed code, however it is possible to handle most code with the
+% preprocessor directives still in it.  This is an approximation that works for most uses, 
+% but some seriously misbalanced uses will still fail to parse.  NiCad avoids those by 
+% resolving #ifdefs using ifdef.txl before parsing.
+
+#ifdef PREPROCESSOR
+tokens
+    % A preprocessor line is one beginning with a # and then anything to end of line (\n#n*)
+    % If the line ends in backslash, then it continues on the next line (\\\n)
+    % Comments are assumed to be part of the preprocessor line (/\*#[(\*/)]*\*/)
+    preprocessor_line   "\#[(\\\n)(\\\r\n)(/\*#[(\*/)]*\*/)#n]*"
+end tokens
+#else
+comments
+    '#
+end comments
+#endif
+
+keys
+    'alignas 'alignof 'asm 'auto 'bool 'break 'case 'catch 'char 'char8_t 'char16_t 'char32_t
+    'class 'co_await 'co_return 'co_yield 'const 'consteval 'constexpr 'constinit 'const_cast 
+    'continue 'decltype 'default 'delete 'do 'double 'dynamic_cast 'else 'enum 'explicit 'extern 
+    'false 'float 'for 'friend 'goto 'if 'inline 'int 'long 'mutable 'namespace 'new 'noexcept 
+    'nullptr 'operator 'private 'protected 'public 'register 'reinterpret_cast 'return 'short 
+    'signed 'sizeof 'static 'static_assert 'static_cast 'struct 'switch 'template 'this 
+    'thread_local 'throw 'true 'try 'typedef 'typeid 'typename 'union 'unsigned 'using 'virtual 
+    'void 'volatile 'wchar_t 'while
+    % alternative operator spellings
+    'and 'and_eq 'bitand 'bitor 'compl 'not 'not_eq 'or 'or_eq 'xor 'xor_eq
+    % NOTE: override, final, import, module, export, concept and requires are deliberately not 
+    % keywords here, since they are used as names in older code
+end keys
+
+compounds
+    ::   ->   ->*  .*   ++   --   <<   <=   >=   ==   !=   <=>
+    &&   ||   *=   /=   '%=  +=   -=   <<=  &=   ^=   |=   '...
+    % >> and >>= conflict with closing template argument lists
+end compounds
+
+
+% ===== Programs =====
+
+define program
+    [translation_unit]
+end define
+
+% A C++ translation unit is a sequence of declarations and function definitions
+define translation_unit
+    [repeat function_definition_or_declaration]
+end define
+
+define function_definition_or_declaration
+    [namespace_member] [!]                  % [!] commits to each one, to avoid backtracking
+end define
+
+define namespace_member
+#ifdef PREPROCESSOR
+        [preprocessor]
+    |
+#endif
+        [null_declaration]
+    |   [namespace_definition]
+    |   [linkage_specification]
+    |   [module_declaration]
+#ifdef MACROS
+    |   [standalone_macro_declaration]
+#endif
+    |   [function_definition]
+    |   [declaration]
+#ifdef MACROS
+    |   [macro_declaration_or_statement]
+#endif
+#ifdef ROBUST
+    |   [unknown_declaration_or_statement]
+#endif
+end define
+
+#ifdef PREPROCESSOR
+define preprocessor
+    [NL] [preprocessor_line] [NL]
+end define
+#endif
+
+define null_declaration
+    '; [NL]
+end define
+
+define semi
+        '; [NL]
+#ifdef PREPROCESSOR
+    |   [repeat preprocessor+] '; [NL]
+#endif
+end define
+
+define namespace_definition
+        [opt 'inline] 'namespace [repeat attribute_specifier] [opt namespace_name] [repeat attribute_or_macro] 
+        '{                              [IN][NL]
+            [translation_unit]          [EX]
+        '}                              [NL]
+    |   'namespace [identifier] '= [qualified_name] '; [NL]
+end define
+
+define namespace_name
+    [identifier] [repeat nested_namespace_name]
+end define
+
+define nested_namespace_name
+    [SPOFF] ':: [SPOFF] [opt inline_space] [identifier]
+end define
+
+define inline_space
+    'inline [SPON]
+end define
+
+define linkage_specification
+        'extern [string_literal] '{     [IN][NL]
+            [translation_unit]          [EX]
+        '}                              [NL]
+end define
+
+% C++20 modules
+
+define module_declaration
+        [opt 'export] 'module [opt module_name] [opt module_partition] [repeat attribute_specifier] '; [NL]
+    |   'module ': 'private '; [NL]
+    |   [opt 'export] 'import [imported_module] [repeat attribute_specifier] '; [NL]
+    |   'export '{                      [IN][NL]
+            [translation_unit]          [EX]
+        '}                              [NL]
+end define
+
+define module_name
+    [identifier] [repeat dot_identifier]
+end define
+
+define dot_identifier
+    '. [identifier]
+end define
+
+define module_partition
+    ': [module_name]
+end define
+
+define imported_module
+        [module_name]
+    |   [module_partition]
+    |   [string_literal]
+    |   '< [SPOFF] [repeat header_name_token+] '> [SPON]
+end define
+
+define header_name_token
+    [not '>] [token_or_key]
+end define
+
+
+% ===== Functions =====
+
+% The same structure as in the C grammar, so that NiCad extractors can redefine it similarly.
+
+define function_definition
+    [function_header]
+    [opt function_body_prefix]
+    [compound_statement] [NL]
+    [repeat function_handler]
+end define
+
+% Constructor initializers, and function try blocks
+
+define function_body_prefix
+        [NL] 'try [opt constructor_initializer]
+    |   [constructor_initializer]
+end define
+
+define function_handler
+    'catch '( [exception_declaration] ') [compound_statement] [NL]
+end define
+
+define constructor_initializer
+    [IN][NL] ': [repeat member_initializer+] [EX][NL]
+end define
+
+define member_initializer
+    [member_initializer_item] [!]
+end define
+
+define member_initializer_item
+#ifdef PREPROCESSOR
+        [preprocessor]
+    |
+#endif
+        [qualified_name] [member_initializer_value] [opt pack_expansion] [opt comma_newline]
+#ifdef MACROS
+    |   [macro_call] [opt comma_newline]
+    |   [identifier] [opt comma_newline]
+#endif
+    |   [comma_newline]                                         % observed after #if
+end define
+
+define comma_newline
+    ', [NL]
+end define
+
+define member_initializer_value
+        [parenthesized_arguments]
+    |   [attached_initializer]
+end define
+
+define function_header
+    [repeat template_header]
+    [repeat attribute_specifier]
+    [function_signature]
+end define
+
+define function_signature
+        % With a return type - the usual case
+        [declaration_specifiers] [repeat pointer_operator] [function_declarator]
+        % Without one - constructors, destructors and conversion operators
+    |   [repeat special_function_specifier] [special_function_name] [function_parameters]
+#ifdef MACROS
+        % Functions defined using macros, e.g. TEST_CASE ("name", "[tag]") { }
+    |   [repeat special_function_specifier] [macro_function_header]
+#endif
+end define
+
+define function_declarator
+        [declarator_name] [function_parameters]
+    |   '( [declarator_name] ') [function_parameters]                           % T (min)(T a, T b)
+#ifdef MACROS
+    |   [declarator_name] [upperid] [function_parameters]                       % T min PREVENT_MACRO_SUBSTITUTION (T a, T b)
+#endif
+        % function returning pointer or reference to function or array
+    |   '( [repeat calling_convention] [repeat pointer_operator+] [function_declarator] ') 
+            [repeat declarator_extension+]
+#ifdef MACROS
+    |   [macro_call] [function_parameters] [opt macro_function_parameters]                      % void NAME (f) (int x)
+#endif
+end define
+
+define function_parameters
+    [SPOFF] '( [SPON] [parameter_declaration_clause] ') [repeat function_qualifier]
+end define
+
+#ifdef MACROS
+define macro_function_header
+        [identifier] [SPOFF] '( [SPON] [macro_arguments] ') [opt macro_function_parameters] [repeat function_qualifier]
+end define
+
+define macro_function_parameters
+    [SPOFF] '( [SPON] [parameter_declaration_clause] ') 
+end define
+#endif
+
+define special_function_specifier
+        'inline | 'virtual | 'constexpr | 'consteval | 'static | 'friend | 'extern
+    |   [explicit_specifier]
+    |   [attribute_specifier]
+    |   [calling_convention]
+    |   [inline_extension]
+#ifdef MACROS
+    |   [identifier] [see special_function_start]                               % EXPORT Foo (int x)
+    |   [upperid] [SPOFF] '( [SPON] [macro_arguments] ') [see special_function_start]
+#endif
+#ifdef PREPROCESSOR
+    |   [preprocessor]
+#endif
+end define
+
+define special_function_start
+        [identifier] | '~ | 'operator
+    |   'inline | 'virtual | 'constexpr | 'explicit | 'static | 'friend
+end define
+
+define explicit_specifier
+        'explicit '( [conditional_expression] ')
+    |   'explicit
+end define
+
+define special_function_name
+    [opt global_qualifier] [repeat name_qualifier] [unqualified_special_name]
+end define
+
+define unqualified_special_name
+        [destructor_name]
+    |   [conversion_function_name]
+    |   [name_part]
+end define
+
+define destructor_name
+    [tilde] [SPOFF] [name_part]
+end define
+
+define tilde
+    '~ | 'compl
+end define
+
+define conversion_function_name
+    'operator [SPON] [type_specifiers] [repeat pointer_operator] [SPON]
+end define
+
+% What can follow the parameters of a function
+
+define function_qualifier
+        [cv_qualifier]
+    |   '&& | '&
+    |   [noexcept_specifier]
+    |   'throw '( [list exception_type] ')
+    |   'override | 'final
+    |   [trailing_return_type]
+    |   [requires_clause]
+    |   [attribute_specifier]
+#ifdef GNU
+    |   [asm_label]
+    |   [microsoft_function_qualifier]
+#endif
+#ifdef MACROS
+    |   [function_qualifier_macro]
+#endif
+#ifdef PREPROCESSOR
+    |   [preprocessor]
+#endif
+end define
+
+define noexcept_specifier
+        'noexcept '( [conditional_expression] ')
+    |   'noexcept
+end define
+
+define exception_type
+        [type_id] [opt pack_expansion]
+    |   '...
+end define
+
+define trailing_return_type
+    '-> [type_id]
+end define
+
+#ifdef GNU
+define asm_label
+    [asm_] '( [repeat string_literal+] ')
+end define
+
+define microsoft_function_qualifier
+    'sealed | 'abstract
+end define
+#endif
+
+#ifdef MACROS
+% e.g., Q_DECL_OVERRIDE, GUARDED_BY (mutex), BOOST_NOEXCEPT_IF (x)
+define function_qualifier_macro
+        [identifier] [SPOFF] '( [SPON] [macro_arguments] ')
+    |   [identifier]
+end define
+#endif
+
+% Parameters
+
+define parameter_declaration_clause
+        [list parameter_declaration] [opt ',] [opt parameter_ellipsis]
+#ifdef PREPROCESSOR
+        [repeat preprocessor]
+#endif
+end define
+
+define parameter_ellipsis
+    [SP] '...
+end define
+
+define parameter_declaration
+    [parameter_declaration_item] [!]
+end define
+
+define parameter_declaration_item
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [repeat attribute_specifier] [opt 'this] [parameter_declaration_]
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+end define
+
+define parameter_declaration_
+        [declaration_specifiers] [declarator] [repeat attribute_or_macro] [opt default_argument] [see parameter_end]
+    |   [declaration_specifiers] [opt abstract_declarator] [repeat attribute_or_macro] [opt default_argument] [see parameter_end]
+#ifdef MACROS
+    |   [macro_call] [repeat attribute_or_macro] [see parameter_end]
+#endif
+end define
+
+define parameter_end
+        ', | ') | '...
+#ifdef PREPROCESSOR
+    |   [preprocessor_line]
+#endif
+end define
+
+define default_argument
+    '= [initializer_clause]
+end define
+
+
+% ===== Declarations =====
+
+define declaration
+        [static_assert_declaration]
+    |   [using_declaration]
+    |   [explicit_instantiation]
+    |   [concept_definition]
+    |   [class_definition]
+    |   [enum_definition]
+    |   [asm_statement]
+    |   [simple_declaration]
+    |   [special_function_declaration]
+#ifdef MACROS
+    |   [macro_bodied_function]
+    |   [macro_function_declaration]
+#endif
+end define
+
+#ifdef MACROS
+% e.g., auto f (T x) const -> AUTO_RETURN (g (x))
+define macro_bodied_function
+    [repeat template_header] [repeat attribute_specifier] [declaration_specifiers] [repeat pointer_operator] 
+    [declarator_name] [SPOFF] '( [SPON] [parameter_declaration_clause] ') [repeat cv_qualifier] [repeat macro_call+] [NL]
+end define
+
+% e.g., STDMETHOD (QueryInterface) (REFIID riid) PURE;
+define macro_function_declaration
+    [repeat special_function_specifier] [macro_call] [macro_function_parameters] [repeat function_qualifier] [opt initialization] '; [NL]
+end define
+#endif
+
+define static_assert_declaration
+    [static_assert_] '( [list argument+] ') '; [NL]
+end define
+
+define static_assert_
+    'static_assert | '_Static_assert
+end define
+
+define using_declaration
+        'using 'namespace [repeat attribute_specifier] [qualified_name] [repeat attribute_specifier] '; [NL]
+    |   'using 'enum [qualified_name] '; [NL]
+    |   [repeat template_header] 'using [identifier] [repeat attribute_or_macro] '= [aliased_type] [repeat attribute_or_macro] '; [NL]
+    |   'using [list using_declarator+] [repeat attribute_or_macro] '; [NL]
+end define
+
+define aliased_type
+        [repeat type_modifier] [class_key] [repeat class_attribute] [opt class_name] [opt base_clause] [class_body]
+    |   [type_id]
+#ifdef MACROS
+    |   [macro_call] [repeat qualified_name_part]
+#endif
+end define
+
+define using_declarator
+    [opt 'typename] [member_name] [opt pack_expansion]
+end define
+
+define explicit_instantiation
+    [repeat template_instantiation_prefix] 'template [not '<] [explicitly_instantiated]
+end define
+
+define template_instantiation_prefix
+    'extern | 'inline | 'static | '__extension__
+end define
+
+define explicitly_instantiated
+        [simple_declaration]
+    |   [special_function_declaration]
+end define
+
+define concept_definition
+        [repeat template_header+] 'concept [opt 'bool] [identifier] [repeat attribute_specifier] '= [expression] '; [NL]
+#ifdef MACROS
+    |   'template '( [macro_arguments] ') [macro_template_constraint] '; [NL]                  % observed Range-V3
+#endif
+end define
+
+% Variables, functions, typedefs and forward declarations
+
+define simple_declaration
+        [repeat template_header] [repeat attribute_specifier] [declaration_specifiers] [list init_declarator+] [semi]
+    |   [repeat template_header] [repeat attribute_specifier] [forward_declaration]
+    |   [repeat declaration_modifier] [simple_type_specifier] '( [declarator_name] ') [opt initialization] '; [NL]   % int (x);
+    |   [structured_binding_declaration]
+#ifdef MACROS
+    |   [repeat declaration_modifier+] [macro_call] '; [NL]                                     % typedef FUNCTION (f, (int));
+#endif
+end define
+
+define forward_declaration
+        [repeat declaration_modifier] [class_key] [repeat class_attribute] [member_name] [repeat attribute_or_macro] '; [NL]
+    |   [repeat declaration_modifier] [enum_key] [repeat class_attribute] [qualified_name] [opt enum_base] '; [NL]
+    |   [repeat declaration_modifier] 'friend [type_id] [opt pack_expansion] '; [NL]
+end define
+
+define structured_binding_declaration
+    [structured_binding] [initialization] '; [NL]
+end define
+
+define structured_binding
+    [repeat attribute_specifier] [repeat declaration_modifier] 'auto [repeat cv_qualifier] [repeat pointer_operator] 
+        '[ [list structured_binding_name+] ']
+end define
+
+define structured_binding_name
+    [opt pack_declarator] [identifier] [repeat attribute_specifier]
+end define
+
+define init_declarator
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [init_declarator_]
+end define
+
+define init_declarator_
+        [declarator] [repeat attribute_or_macro] [opt bit_field_size] [opt initialization]
+    |   [bit_field_size]                                        % unnamed
+end define
+
+define bit_field_size
+    ': [conditional_expression]
+end define
+
+% Constructors, destructors, and conversion operators
+
+define special_function_declaration
+    [repeat template_header] [repeat attribute_specifier] 
+    [repeat special_function_specifier] [special_function_name] [function_parameters] [opt initialization] '; [NL]
+end define
+
+% Initialization clause of a declaration, as in "= 7" of "int X = 7;"
+
+define initialization
+        '= [function_definition_keyword]
+    |   '= [initializer_clause]
+    |   [parenthesized_arguments]
+    |   [attached_initializer]
+end define
+
+% Braces attached to a name or type, as in  Point {1, 2}
+define attached_initializer
+    [SPOFF] [braced_initializer] [SPON]
+end define
+
+define function_definition_keyword
+        'default
+    |   'delete [opt delete_reason] [see delete_end]
+end define
+
+define delete_reason
+    '( [string_literal] ')
+end define
+
+define delete_end
+    '; | ',
+end define
+
+define initializer_clause
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [initializer_clause_]
+end define
+
+define initializer_clause_
+        [braced_initializer]
+    |   [expression]
+end define
+
+define braced_initializer
+        '{ '}                                       % redundant, but avoids newlines in output
+    |   '{ [IN] [SPON] [repeat initializer_item+] [EX] '}
+end define
+
+define initializer_item
+    [initializer_item_item] [!]
+end define
+
+define initializer_item_item
+#ifdef PREPROCESSOR
+        [preprocessor]
+    |
+#endif
+        [initializer_element] [opt pack_expansion] [initializer_separator]
+end define
+
+define initializer_separator
+        ', 
+    |   [see '}]
+#ifdef PREPROCESSOR
+    |   [see preprocessor_line]
+#endif
+#ifdef MACROS
+    |   [see identifier]                            % FLAG_ENTRY (a) FLAG_ENTRY (b)
+#endif
+end define
+
+define initializer_element
+        [NL] [braced_initializer]
+    |   [NL] [designator] [opt '=] [initializer_clause]
+    |   [expression]
+#ifdef MACROS
+    |   [macro_call]
+#endif
+end define
+
+define designator
+        [repeat designator_part+]
+#ifdef GNU
+    |   [identifier] ': 
+#endif
+end define
+
+define designator_part
+        '. [identifier]
+    |   '[ [conditional_expression] [opt range_designator] ']
+end define
+
+define range_designator
+    '... [SP] [conditional_expression]
+end define
+
+% Parameter packs - these differ only in formatting:  args...   typename... T   T ...args
+define pack_expansion
+    [SPOFF] '... [SPON]
+end define
+
+define pack_introducer
+    [SPOFF] '... [SPON] [opt space_before_name]
+end define
+
+define space_before_name
+    [see identifier] [SP]
+end define
+
+define pack_declarator
+    '... [SPOFF]
+end define
+
+
+% ===== Declaration specifiers =====
+
+define declaration_specifiers
+    [repeat declaration_modifier] [declared_type] [repeat trailing_modifier]
+end define
+
+define declared_type
+        [type_specifier]
+#ifdef MACROS
+    |   [macro_call] [repeat qualified_name_part] [see macro_type_follower]                     % API (bool) operator== ( ... )
+#endif
+end define
+
+#ifdef MACROS
+define macro_type_follower
+    [identifier] | 'operator | '* | '&
+end define
+#endif
+
+define declaration_modifier
+        [storage_class_specifier]
+    |   [type_modifier]
+    |   [explicit_specifier]
+    |   [inline_extension]
+#ifdef MACROS
+    |   [declaration_modifier_macro]
+#endif
+#ifdef PREPROCESSOR
+    |   [preprocessor]
+#endif
+end define
+
+define storage_class_specifier
+        'static [SPON] | 'inline [SPON] | 'virtual [SPON] | 'constexpr [SPON] | 'typedef [SPON] | 'friend [SPON] | 'mutable [SPON] | 'register [SPON]
+    |   'thread_local [SPON] | 'consteval [SPON] | 'constinit [SPON] | 'export [SPON]
+    |   'extern [SPON] [opt string_literal]
+#ifdef GNU
+    |   '__thread [SPON] | '_Thread_local [SPON] | '_Noreturn [SPON]
+#endif
+end define
+
+define type_modifier
+        [cv_qualifier]
+    |   [attribute_specifier]
+    |   [calling_convention]
+end define
+
+define inline_extension
+        '__inline [SPON] | '__inline__ [SPON] | '__forceinline [SPON] 
+end define
+
+define cv_qualifier
+        'const [SPON] | 'volatile [SPON]
+#ifdef GNU
+    |   'restrict [SPON] | '__restrict [SPON] | '__restrict__ [SPON] | '__const [SPON] | '__volatile__ [SPON] | '__volatile [SPON] 
+    |   '_Nonnull [SPON] | '_Nullable [SPON] | 'absl_nonnull [SPON] | 'absl_nullable [SPON] | '__unaligned [SPON] | '__ptr64 [SPON] | '__ptr32 [SPON]
+#endif
+end define
+
+define calling_convention
+        '__cdecl [SPON] | '__stdcall [SPON] | '__fastcall [SPON] | '__thiscall [SPON] | '__vectorcall [SPON] | '__clrcall [SPON] | '__pascal [SPON] | '__CRTDECL [SPON]
+end define
+
+#ifdef MACROS
+% A macro used like a keyword, e.g.,  EXPORT void f ();  FORCE_INLINE T g ();  API (x) int h ();
+% The lookahead distinguishes these from type names.
+define declaration_modifier_macro
+        [identifier] [see macro_then_keyword]
+    |   [identifier] [see typed_name] 
+    |   [identifier] [see function_pointer_type]
+    |   [upperid] [see type_and_declarator]
+    |   [macro_call] [see macro_modifier_follower]
+end define
+
+% FMT_INLINE FMT_CONSTEXPR static ...
+define macro_then_keyword
+    [repeat macro_or_attribute_use] [declaration_keyword]
+end define
+
+define macro_or_attribute_use
+        [attribute_specifier]
+    |   [identifier] [opt macro_block_arguments]
+end define
+
+define function_pointer_type
+    [identifier] '( [pointer]
+end define
+
+define macro_modifier_follower
+        [macro_then_keyword]
+    |   [typed_name]
+    |   [upperid] [see type_and_declarator]
+end define
+
+% api_export ns::type *name
+define typed_name
+    [name_part] [repeat qualified_name_part] [repeat pointer_operator] [lower_name]
+end define
+
+% Upper case here is usually an attribute, e.g.,  Foo x GUARDED_BY (mutex);
+define lower_name
+    [not upper_attribute_use] [declared_name_start]
+end define
+
+define upper_attribute_use
+    [upperid] [upper_attribute_end]
+end define
+
+define upper_attribute_end
+    '( | '; | '= | ', | ') | '{
+end define
+
+define identifier_list_end
+    ', | ')
+end define
+
+define type_and_declarator
+    [identifier] [type_or_declarator_operator]
+end define
+
+define type_or_declarator_operator
+    ':: | '< | '* | '& | '&&
+end define
+
+#endif
+
+define declaration_keyword
+        'static | 'inline | 'virtual | 'constexpr | 'typedef | 'friend | 'mutable | 'extern | 'thread_local 
+    |   'const | 'volatile | 'explicit | 'consteval | 'constinit | '__inline | '__forceinline | '__declspec
+    |   [class_key] | 'enum | 'typename | 'auto | 'decltype | [simple_type_word]
+end define
+
+define trailing_modifier
+        [type_modifier]
+    |   [storage_class_specifier]
+    |   [inline_extension]
+#ifdef MACROS
+    |   [upperid] [see pointer_qualifier_macro_follower]        % int WINAPI f ()
+    |   [upperid] [SPOFF] '( [SPON] [macro_arguments] ') [see declared_name_start]              % int ALIGNED (16) x
+    |   [identifier] [see lower_declared_name]                  % int _my_cdecl f ()
+#endif
+end define
+
+#ifdef MACROS
+define lower_declared_name
+    [lower_name] [not identifier_list_end]
+end define
+#endif
+
+define declared_name_start
+    [identifier] | 'operator
+end define
+
+% A type_specifier is the actual type of the item, as in "int" of "static int *X;"
+
+define type_specifier
+        [simple_type_specifier]
+    |   [decltype_specifier]
+    |   [elaborated_type_specifier]
+    |   [typename_specifier]
+    |   [constrained_auto]
+    |   [qualified_type_name]
+end define
+
+define simple_type_specifier
+    [simple_type_word] [repeat simple_type_word_or_qualifier]
+end define
+
+define simple_type_word_or_qualifier
+        [simple_type_word]
+    |   [cv_qualifier] 
+end define
+
+define simple_type_word
+        'void [SPON] | 'bool [SPON] | 'char [SPON] | 'short [SPON] | 'int [SPON] | 'long [SPON] | 'float [SPON] | 'double [SPON] | 'signed [SPON] | 'unsigned [SPON] 
+    |   'auto [SPON] | 'wchar_t [SPON] | 'char8_t [SPON] | 'char16_t [SPON] | 'char32_t [SPON]
+#ifdef GNU
+    |   '__int8 [SPON] | '__int16 [SPON] | '__int32 [SPON] | '__int64 [SPON] | '__int128 [SPON] | '__int128_t [SPON] | '__uint128_t [SPON] | '__float128 [SPON] 
+    |   '__signed__ [SPON] | '__signed [SPON] | '_Bool [SPON] | '_Complex [SPON] | '__complex__ [SPON] | '__wchar_t [SPON]
+#endif
+end define
+
+define decltype_specifier
+        [decltype_] [SPOFF] '( [SPON] [decltype_operand] ') [repeat qualified_name_part]
+end define
+
+define decltype_
+        'decltype
+#ifdef GNU
+    |   'typeof | '__typeof | '__typeof__ | '__decltype | '__underlying_type
+#endif
+end define
+
+define decltype_operand
+        'auto
+    |   [expression_list] [see ')]
+    |   [type_id]
+end define
+
+define elaborated_type_specifier
+        [class_key] [repeat class_attribute] [qualified_type_name]
+#ifdef MACROS
+    |   [class_key] [macro_call]
+#endif
+    |   'enum [SPON] [qualified_type_name]
+end define
+
+define typename_specifier
+        'typename [SPON] [decltype_specifier]
+    |   'typename [SPON] [qualified_type_name]
+#ifdef MACROS
+    |   'typename [SPON] [macro_call] [repeat qualified_name_part]
+#endif
+end define
+
+% C++20 constrained placeholder, e.g., std::integral auto x
+define constrained_auto
+        [qualified_name] 'auto
+    |   [qualified_name] 'decltype '( 'auto ')
+end define
+
+define qualified_type_name
+    [qualified_name] [not '::]                      % so that ns::f is never taken to be a type ns and name ::f
+end define
+
+% A list of type specifiers, with no storage classes or macros
+
+define type_specifiers
+        [repeat type_modifier] 
+#ifdef MACROS
+        [opt name_prefix_macro] 
+#endif
+        [type_specifier] [repeat type_modifier]
+#ifdef MACROS
+    |   [repeat type_modifier] [macro_call] [repeat qualified_name_part] [see pointer_or_reference]                 % STACK_OF (int) *
+#endif
+end define
+
+
+% ===== Names =====
+
+define identifier
+    [id] [SPON]
+end define
+
+define qualified_name
+    [opt global_qualifier] [name_part] [repeat qualified_name_part]
+end define
+
+define qualified_name_part
+    [SPOFF] ':: [SPOFF] [opt template_space] [name_part]
+end define
+
+define template_space
+    'template [SPON]
+end define
+
+define name_part
+    [identifier] [opt template_arguments] [!]
+end define
+
+define name_qualifier
+    [name_part] [SPOFF] ':: [SPOFF]
+end define
+
+define global_qualifier
+    ':: [SPOFF]
+end define
+
+% The name being declared, which may be qualified
+
+define declarator_name
+    [opt global_qualifier] [repeat name_qualifier] [unqualified_declarator_name]
+end define
+
+define unqualified_declarator_name
+        [operator_function_name]
+    |   [name_part]
+end define
+
+% A name which may be that of any kind of member
+
+define member_name
+    [opt global_qualifier] [repeat name_qualifier] [unqualified_member_name]
+end define
+
+define unqualified_member_name
+        [operator_function_name]
+    |   [conversion_function_name]
+    |   [destructor_name]
+    |   [name_part]
+end define
+
+define operator_function_name
+        'operator [SPOFF] [overloadable_operator] [opt template_arguments] [SPON]
+    |   'operator [literal_operator_name] [opt template_arguments] [SPON]
+    |   'operator [SPON] [new_or_delete] [opt empty_brackets]
+    |   'operator [SPON] 'co_await
+end define
+
+define literal_operator_name
+        [suffixedstringlit]
+    |   [stringlit] [identifier]
+end define
+
+define new_or_delete
+    'new | 'delete
+end define
+
+define empty_brackets
+    [SPOFF] '[ '] [SPON]
+end define
+
+define overloadable_operator
+        '( ') | '[ ']
+    |   '->* | '-> | '++ | '-- | '<=> | '<<= | '> '>= | '> '> | '<< | '<= | '>= | '== | '!= | '&& | '|| 
+    |   '*= | '/= | '%= | '+= | '-= | '&= | '^= | '|= 
+    |   '+ | '- | '* | '/ | '% | '^ | '& | '| | '~ | '! | '= | '< | '> | ',
+    |   'and | 'or | 'not | 'xor | 'bitand | 'bitor | 'compl
+end define
+
+
+% ===== Declarators =====
+
+% A declarator is the actual declared item, as in "*X" of "static int *X;"
+
+define declarator
+    [repeat pointer_operator] [direct_declarator] [repeat declarator_extension]
+end define
+
+define direct_declarator
+        [opt pack_declarator] [declarator_name]
+    |   [parenthesized_declarator]
+end define
+
+% Only the forms that can't be a call: a pointer or reference, and a function or array of it
+
+define parenthesized_declarator
+        '( [repeat calling_convention_or_macro] [repeat pointer_operator+] [opt direct_declarator] [repeat declarator_extension] ') 
+            [see parameters_or_dimension]
+    |   '( [opt name_prefix] [declarator_name] ') [see '(] [see function_parameters_not_arguments]
+end define
+
+% e.g., typedef int (APIENTRYP name) (int x);
+define name_prefix
+    [identifier] [see identifier]
+end define
+
+define calling_convention_or_macro
+        [calling_convention]
+    |   [attribute_specifier]
+#ifdef MACROS
+    |   [upperid] [see calling_convention_end]
+#endif
+end define
+
+define calling_convention_end
+        '* | '& | [qualified_pointer]
+end define
+
+define parameters_or_dimension
+    '( | '[
+end define
+
+define function_parameters_not_arguments
+    '( [list parameter_declaration] [opt ',] [opt '...] ') 
+end define
+
+define declarator_extension
+        [function_parameters]
+    |   [array_dimension]
+    |   [attribute_specifier]
+end define
+
+define array_dimension
+    [SPOFF] '[ [SPON] [repeat cv_qualifier] [opt 'static] [opt expression] '] 
+end define
+
+define pointer_operator
+        [pointer] [SPOFF] [repeat pointer_qualifier]
+end define
+
+define pointer
+        '* | '&& | '& | 'bitand | 'and
+    |   [qualified_pointer]
+#ifdef GNU
+    |   '^                                                      % blocks and C++/CLI handles
+#endif
+end define
+
+define qualified_pointer
+    [opt global_qualifier] [repeat name_qualifier+] '*        % pointer to member
+end define
+
+define pointer_qualifier
+        [cv_qualifier] 
+    |   [calling_convention] 
+    |   [attribute_specifier] 
+#ifdef MACROS
+    |   [pointer_qualifier_macro] [SPON]
+#endif
+end define
+
+#ifdef MACROS
+% e.g., char * absl_nonnull f ();   T * _Nullable * x;
+define pointer_qualifier_macro
+    [identifier] [see pointer_qualifier_macro_follower]
+end define
+
+define pointer_qualifier_macro_follower
+    [declared_name_start] | [pointer_or_reference] | '( [pointer]
+end define
+
+define pointer_or_reference
+    '* | '& | '&& | 'const | 'volatile
+end define
+#endif
+
+% For expressions and template arguments mentioning types (e.g. casts and sizeof)
+
+define type_id
+    [type_specifiers] [opt abstract_declarator]
+end define
+
+define abstract_declarator
+        [repeat pointer_operator+] [opt pack_expansion] [repeat declarator_extension] [SPON]
+    |   [repeat pointer_operator] [SPON] [parenthesized_abstract_declarator] [repeat declarator_extension]
+    |   [pack_expansion] [repeat declarator_extension]
+    |   [repeat declarator_extension+]
+#ifdef MACROS
+    |   [pointer_macro_name] [repeat declarator_extension+]     % void CDECL (int)
+#endif
+end define
+
+define parenthesized_abstract_declarator
+    '( [repeat calling_convention_or_macro] [repeat pointer_operator+] [opt pointer_macro_name] [opt pack_expansion] [repeat declarator_extension] ') [SPON]
+end define
+
+define pointer_macro_name
+    [identifier]
+end define
+
+
+% ===== Attributes =====
+
+define attribute_specifier
+        '[ '[ [repeat attribute_token] '] '] [SPON]
+    |   'alignas [SPOFF] '( [SPON] [list argument+] ') 
+#ifdef GNU
+    |   [gnu_attribute_] '( [macro_arguments] ')
+    |   '__declspec [SPOFF] '( [SPON] [macro_arguments] ')
+    |   '__extension__
+#endif
+end define
+
+define gnu_attribute_
+    '__attribute__ | '__attribute
+end define
+
+define attribute_token
+#ifdef PREPROCESSOR
+        [preprocessor]
+    |
+#endif
+        '( [macro_arguments] ')
+    |   '[ [repeat attribute_token] ']
+    |   [not ']] [not ')] [token_or_key]
+end define
+
+define attribute_or_macro
+        [attribute_specifier]
+#ifdef GNU
+    |   [asm_label]
+#endif
+#ifdef MACROS
+    |   [upperid] [SPOFF] '( [SPON] [macro_arguments] ') 
+    |   [identifier] [see attribute_macro_end]
+#endif
+end define
+
+% What can follow a macro used as an attribute
+define attribute_macro_end
+        [identifier] | '{ | '; | '= | ', | ') | ':: | '[
+end define
+
+
+% ===== Classes =====
+
+define class_key
+        'class [SPON] | 'struct [SPON] | 'union [SPON]
+#ifdef GNU
+    |   '__interface [SPON]
+    |   'MIDL_INTERFACE '( [string_literal] ')
+    |   'interface [see identifier]                             % as defined in Microsoft headers
+#endif
+end define
+
+define class_attribute
+        [attribute_specifier]
+#ifdef MACROS
+    |   [identifier] [SPOFF] '( [SPON] [macro_arguments] ')
+    |   [identifier] [see class_attribute_follower] [not class_head_end]      % class EXPORT Foo, but not class Foo final
+#endif
+#ifdef PREPROCESSOR
+    |   [preprocessor]
+#endif
+end define
+
+define class_attribute_follower
+    [identifier] | '[ | 'alignas | '__attribute__ | '__declspec
+end define
+
+define class_head_end
+    [class_qualifier] [class_body_start]
+end define
+
+define class_body_start
+    '{ | ':
+end define
+
+define class_definition
+    [repeat template_header] [repeat attribute_specifier] [repeat declaration_modifier] [opt managed_class_prefix]
+    [class_key] [repeat class_attribute] [opt class_name] [repeat class_qualifier] [opt base_clause] 
+    [class_body]
+    [repeat trailing_modifier] [list init_declarator] [repeat attribute_or_macro] '; [NL]
+end define
+
+define managed_class_prefix
+    [opt access_keyword] [managed_class_kind]
+end define
+
+define managed_class_kind
+    'ref | 'value
+end define
+
+define class_name
+    [qualified_name]
+end define
+
+define class_qualifier
+        'final | 'sealed | 'abstract
+    |   [requires_clause]
+#ifdef MACROS
+    |   [upperid]                                               % Q_DECL_FINAL
+#endif
+end define
+
+define base_clause
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    ': [base_specifiers]
+end define
+
+define base_specifiers
+    [list base_specifier+]
+end define
+
+define base_specifier
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [repeat attribute_specifier] [repeat base_modifier] [base_type] [opt pack_expansion] 
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+end define
+
+define base_modifier
+    'virtual | 'public | 'protected | 'private
+end define
+
+define base_type
+        [decltype_specifier]
+#ifdef MACROS
+    |   [name_prefix_macro] [qualified_name]
+#endif
+    |   [opt 'typename] [qualified_name] [opt macro_base_arguments]
+end define
+
+define macro_base_arguments
+    '( [macro_arguments] ')
+end define
+
+define class_body
+    '{ [SPON]                                          [IN][NL]
+        [repeat member_declaration]             [EX]
+    '}
+end define
+
+define member_declaration
+    [member_declaration_] [!]                   % [!] commits to each one, to avoid backtracking
+end define
+
+define member_declaration_
+#ifdef PREPROCESSOR
+        [preprocessor]
+    |
+#endif
+        [null_declaration]
+    |   [access_specifier]
+#ifdef MACROS
+    |   [standalone_macro_declaration]
+#endif
+    |   [function_definition]
+    |   [declaration]
+    |   [unnamed_bit_field]
+    |   [access_declaration]
+#ifdef GNU
+    |   [managed_property]
+#endif
+#ifdef MACROS
+    |   [macro_declaration_or_statement]
+#endif
+#ifdef ROBUST
+    |   [unknown_declaration_or_statement]
+#endif
+end define
+
+#ifdef GNU
+% Microsoft managed extension
+define managed_property
+    [repeat storage_class_specifier] 'property [declaration_specifiers] [declarator] '{ [IN][NL]
+        [repeat managed_accessor]               [EX]
+    '} [NL]
+end define
+
+define managed_accessor
+        [function_definition]
+    |   [simple_declaration]
+    |   [identifier] '; [NL]                                    % get; set;
+end define
+#endif
+
+define access_specifier
+        [EX] [access_keyword] [opt access_qualifier] [SPOFF] ': [SPON] [IN][NL]
+    |   [EX] [qt_signals] [SPOFF] ': [SPON] [IN][NL]
+#ifdef GNU
+    |   [EX] 'internal [SPOFF] ': [SPON] [IN][NL]                    % Microsoft managed extension
+#endif
+#ifdef MACROS
+    |   [EX] [upperid] [SPOFF] ': [SPON] [not integer_constant] [IN][NL]      % observed
+#endif
+end define
+
+define access_keyword
+    'public | 'protected | 'private
+end define
+
+define access_qualifier
+        [identifier]                                            % Qt slots and Q_SLOTS
+    |   [access_keyword]                                        % C++/CLI public private:
+end define
+
+define qt_signals
+    'signals | 'Q_SIGNALS
+end define
+
+define unnamed_bit_field
+    [type_specifiers] [bit_field_size] '; [NL]
+end define
+
+% Old style, without using
+define access_declaration
+    [opt global_qualifier] [repeat name_qualifier+] [unqualified_member_name] '; [NL]
+end define
+
+
+% ===== Enumerations =====
+
+define enum_key
+        'enum 'class | 'enum 'struct | 'enum
+end define
+
+define enum_definition
+    [repeat attribute_specifier] [repeat declaration_modifier]
+    [enum_key] [repeat class_attribute] [opt qualified_name] [opt enum_attribute] [opt enum_base] 
+    [enumerator_body]
+    [list init_declarator] [repeat attribute_or_macro] '; [NL]
+end define
+
+define enum_attribute
+#ifdef MACROS
+    [identifier]
+#else
+    [empty] [not empty]
+#endif
+end define
+
+define enum_base
+    ': [type_specifiers]
+end define
+
+define enumerator_body
+    '{ [SPON]                                          [IN][NL]
+        [repeat enumerator]                     [EX]
+    '} 
+end define
+
+define enumerator
+    [enumerator_item] [!]
+end define
+
+define enumerator_item
+#ifdef PREPROCESSOR
+        [preprocessor]
+    |
+#endif
+        [identifier] [repeat attribute_or_macro] [opt enumerator_value] [enumerator_separator]
+#ifdef MACROS
+    |   [macro_call] [opt enumerator_value] [opt ',] [NL]
+#endif
+    |   ', [NL]                                                 % observed, left behind by resolved #ifdefs
+end define
+
+define enumerator_value
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    '= [conditional_expression]
+end define
+
+define enumerator_separator
+        ', [NL] 
+    |   [NL] [see '}]
+#ifdef PREPROCESSOR
+    |   [NL] [see preprocessor_line]
+#endif
+#ifdef MACROS
+    |   [NL] [see identifier]
+#endif
+end define
+
+
+% ===== Templates and concepts =====
+
+define template_header
+        'template '< [SPOFF] [list template_parameter] [SPOFF] '> [SPON] [opt requires_clause] [NL]
+#ifdef MACROS
+    |   'template '( [macro_arguments] ') [opt macro_template_constraint] [NL]                  % observed Range-V3
+#endif
+end define
+
+define template_template_header
+    'template '< [SPOFF] [list template_parameter] [SPOFF] '> [SPON] [opt template_template_header] 
+end define
+
+#ifdef MACROS
+define macro_template_constraint
+    '( [macro_arguments] ')
+end define
+#endif
+
+define template_parameter
+    [template_parameter_item] [!]
+end define
+
+define template_parameter_item
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [template_parameter_] [see template_argument_end]
+end define
+
+define template_parameter_
+        [typename_or_class] [opt pack_introducer] [opt identifier] [opt type_parameter_default] [see template_argument_end]
+    |   [template_template_header] [typename_or_class] [opt pack_introducer] [opt identifier] [opt type_parameter_default]
+    |   [qualified_name] [opt pack_introducer] [opt identifier] [type_parameter_default]                   % constrained parameter
+    |   [declaration_specifiers] [declarator] [opt template_parameter_default] [see template_argument_end]
+    |   [declaration_specifiers] [opt abstract_declarator] [opt template_parameter_default] [see template_argument_end]
+#ifdef MACROS
+    |   [macro_call] [opt template_parameter_default]
+#endif
+end define
+
+define typename_or_class
+        'typename [SPON]
+    |   'class [SPON]
+end define
+
+define type_parameter_default
+    '= [type_id] [see template_argument_end]
+end define
+
+define template_parameter_default
+    '= [template_argument]
+end define
+
+define template_arguments
+        [SPOFF] '< [SPOFF] [list template_argument] [SPOFF] '> [SPON]
+    |   [SPOFF] '< [SPOFF] [list comparison_or_template_argument] [SPOFF] '> [SPON]
+end define
+
+% e.g., enable_if <I < sizeof... (T), void>  where  I < ... > looks like a template name
+define comparison_or_template_argument
+        [identifier] '< [template_argument_expression] [see template_argument_end] [!]
+    |   [template_argument]
+end define
+
+define template_argument
+    [template_argument_item] [!]
+end define
+
+define template_argument_item
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [template_argument_]
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+end define
+
+define template_argument_
+        [type_id] [opt pack_expansion] [see template_argument_end]
+    |   [template_argument_expression] [opt pack_expansion] [see template_argument_end]
+    |   [braced_initializer]
+end define
+
+define template_argument_end
+        ', | '>
+#ifdef PREPROCESSOR
+    |   [preprocessor_line]
+#endif
+end define
+
+% In template arguments, > must be in parentheses
+
+define template_argument_expression
+    [cast_expression] [repeat template_argument_operation] [opt template_argument_choice]
+end define
+
+define template_argument_operation
+    [template_argument_operator] [cast_expression]
+end define
+
+define template_argument_operator
+        [logical_OR_operator] | [logical_AND_operator]
+    |   [simple_template_argument_operator]
+end define
+
+define simple_template_argument_operator
+        '== | '!= | '<=> | '<= | '>= | '<< | '< | '+ | '- | '* | '/ | '% | '^ | '| | '& 
+    |   'bitand | 'bitor | 'xor | 'not_eq
+end define
+
+define template_argument_choice
+    '? [expression_list] ': [template_argument_expression]
+end define
+
+% Requires clauses and expressions
+
+define requires_clause
+    'requires [constraint] [repeat constraint_operation]
+end define
+
+define constraint_operation
+    [constraint_operator] [constraint]
+end define
+
+define constraint_operator
+    [logical_OR_operator] | [logical_AND_operator]
+end define
+
+define constraint
+        [requires_expression]
+    |   [parenthesized_expression]
+    |   'true | 'false
+    |   [qualified_name]
+end define
+
+define requires_expression
+    'requires [opt requires_parameters] '{ [SPON]      [IN][NL]
+        [repeat requirement]                    [EX]
+    '}
+end define
+
+define requires_parameters
+    '( [parameter_declaration_clause] ')
+end define
+
+define requirement
+        'typename [SPON] [qualified_name] '; [NL]
+    |   '{ [SPON] [expression_list] '} [opt 'noexcept] [opt type_constraint] '; [NL]
+    |   'requires [expression] '; [NL]
+    |   [expression_list] '; [NL]
+#ifdef PREPROCESSOR
+    |   [preprocessor]
+#endif
+end define
+
+define type_constraint
+    '-> [type_id]
+end define
+
+
+% ===== Statements =====
+
+define statement
+#ifdef PREPROCESSOR
+        [repeat preprocessor+] [statement]
+    |
+#endif
+        [label] [opt labeled_statement]
+    |   [unlabeled_statement]
+end define
+
+define labeled_statement
+    [not '}] [statement]
+end define
+
+define label
+        [EX][SP][SP] 'case [case_expression] [SPOFF] ': [SPON] [IN][NL]
+    |   [EX][SP][SP] 'default [SPOFF] ': [SPON] [IN][NL]
+    |   [EX] [repeat attribute_specifier] [label_name] [SPOFF] ': [SPON] [repeat attribute_specifier] [IN][NL]
+end define
+
+define case_expression
+        [conditional_expression] [opt range_designator]
+end define
+
+define label_name
+    [identifier]
+end define
+
+define unlabeled_statement
+        [structured_statement]
+    |   [simple_statement]
+end define
+
+define structured_statement
+    [repeat attribute_specifier] [structured_statement_]
+end define
+
+define structured_statement_
+        [compound_statement] [NL]
+    |   [if_statement]
+    |   [for_statement]
+    |   [while_statement]
+    |   [do_statement]
+    |   [switch_statement]
+    |   [try_statement]
+end define
+
+define simple_statement
+        [jump_statement]
+    |   [null_statement]
+    |   [expression_statement]
+#ifdef MACROS
+    |   [macro_prefixed_statement]
+#endif
+end define
+
+define null_statement
+    [repeat attribute_specifier] '; [NL]
+end define
+
+define compound_statement
+    '{ [SPON]                                          [IN][NL]
+        [compound_statement_body]               [EX]
+    '} 
+end define
+
+define compound_statement_body
+    [repeat block_item]
+end define
+
+define block_item
+    [declaration_or_statement] [!]              % [!] commits to each one, to avoid backtracking
+end define
+
+define declaration_or_statement
+#ifdef PREPROCESSOR
+        [preprocessor]
+    |
+#endif
+#ifdef MACROS
+        [macro_if_statement]
+    |   [standalone_macro]
+    |
+#endif
+        [label]
+    |   [structured_statement]
+    |   [jump_statement]
+    |   [null_statement]
+    |   [local_declaration]
+    |   [expression_statement]
+#ifdef MACROS
+    |   [macro_prefixed_statement]
+    |   [macro_declaration_or_statement]
+#endif
+#ifdef ROBUST
+    |   [unknown_declaration_or_statement]
+#endif
+end define
+
+% Declarations in statements.  Here  T x (y);  is a variable, not a function, if it can be.
+
+define local_declaration
+        [static_assert_declaration]
+    |   [using_declaration]
+    |   'namespace [identifier] '= [qualified_name] '; [NL]
+    |   [class_definition]
+    |   [enum_definition]
+    |   [asm_statement]
+    |   [local_variable_declaration]
+    |   [not call_of_call] [simple_declaration]
+end define
+
+% f (x) (y);  could also declare a function x
+define call_of_call
+    [identifier] '( [identifier] ') '( [list expression_argument] ') ';
+end define
+
+define local_variable_declaration
+    [repeat attribute_specifier] [declaration_specifiers] [list local_init_declarator+] [semi]
+end define
+
+define local_init_declarator
+    [local_declarator] [repeat attribute_or_macro] [opt local_initialization] [see local_declarator_end]
+end define
+
+define local_initialization
+        '= [initializer_clause]
+    |   [SPOFF] '( [SPON] [list expression_argument+] ')
+    |   [attached_initializer]
+end define
+
+% Arguments that can't be types
+define expression_argument
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [initializer_clause_] [opt pack_expansion] [see argument_end] 
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+end define
+
+define local_declarator
+    [repeat pointer_operator] [declarator_name] [repeat array_dimension]
+end define
+
+define local_declarator_end
+        ', | ';
+#ifdef PREPROCESSOR
+    |   [preprocessor_line]
+#endif
+end define
+
+define expression_statement
+    [repeat attribute_specifier] [expression_list] [semi]
+end define
+
+define jump_statement
+    [repeat attribute_specifier] [jump_statement_] [semi]
+end define
+
+define jump_statement_
+        'return [opt initializer_clause] [repeat comma_expression]
+    |   'co_return [opt initializer_clause]
+    |   'break
+    |   'continue
+    |   'goto [label_name]
+#ifdef GNU
+    |   'goto '* [expression]
+#endif
+end define
+
+define comma_expression
+    ', [expression]
+end define
+
+define sub_statement
+        [compound_statement] [NL]               % avoid { on separate line
+    |   [IN][NL] [not '{] [statement] [EX]
+#ifdef MACROS
+    |   [IN][NL] [not '{] [macro_declaration_or_statement] [EX]
+#endif
+end define
+
+define if_statement
+        'if [opt constexpr_or_macro] '( [opt init_statement] [condition] 
+#ifdef PREPROCESSOR
+            [repeat preprocessor]
+#endif
+        ') [repeat attribute_specifier] [opt statement_attribute_macro] [sub_statement]
+        [opt else_statement]
+    |   'if [opt '!] 'consteval [compound_statement] [NL]
+        [opt else_statement]
+#ifdef MACROS
+    |   'if [macro_call] [sub_statement]                        % if CONSTEXPR (x)
+        [opt else_statement]
+#endif
+end define
+
+define statement_attribute_macro
+#ifdef MACROS
+    [upperid] [see '{]                                          % if (x) LIKELY { ... }
+#else
+    [empty] [not empty]
+#endif
+end define
+
+define constexpr_or_macro
+        'constexpr
+#ifdef MACROS
+    |   [identifier]
+#endif
+end define
+
+define else_statement
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    'else [repeat attribute_specifier] [else_sub_statement]
+end define
+
+define else_sub_statement
+        [if_statement]                          % to format else-if correctly
+#ifdef MACROS
+    |   [macro_else_if]
+#endif
+    |   [sub_statement]
+end define
+
+#ifdef MACROS
+% e.g., else IF_CONSTEXPR (x) { ... }
+define macro_else_if
+    [macro_call] [compound_statement] [NL]
+    [opt else_statement]
+end define
+#endif
+
+define init_statement
+        '; 
+    |   [init_statement_declaration] ';
+    |   [using_alias] ';
+    |   [expression_list] ';
+end define
+
+define using_alias
+    'using [identifier] '= [type_id]
+end define
+
+define condition
+        [condition_declaration] [see condition_end]
+    |   [expression_list] 
+end define
+
+define condition_end
+        ') | ';
+#ifdef PREPROCESSOR
+    |   [preprocessor_line]
+#endif
+end define
+
+% Declarations in conditions and for loops
+
+define condition_declaration
+        [repeat attribute_specifier] [declaration_specifiers] [declarator] [repeat attribute_or_macro] [condition_initialization]
+    |   [structured_binding] [initialization]
+end define
+
+define condition_initialization
+        '= [initializer_clause]
+    |   [attached_initializer]
+end define
+
+define init_statement_declaration
+        [repeat attribute_specifier] [declaration_specifiers] [list init_declarator+] 
+    |   [structured_binding] [initialization]
+end define
+
+define switch_statement
+        'switch '( [opt init_statement] [condition] ') [sub_statement]
+#ifdef MACROS
+    |   'switch [macro_call] [sub_statement]
+#endif
+end define
+
+define while_statement
+        'while '( [condition] ') [repeat attribute_specifier] [sub_statement]
+#ifdef MACROS
+    |   'while [macro_call] [sub_statement]
+#endif
+end define
+
+define do_statement
+    'do [sub_statement] 'while '( [expression_list] ') [opt ';] [NL]
+end define
+
+define for_statement
+        'for '( [for_init_statement] [opt condition] '; [opt expression_list] ') [repeat attribute_specifier] [sub_statement]
+    |   'for [opt 'co_await] '( [opt init_statement] [for_range_declaration] ': [initializer_clause] ') [repeat attribute_specifier] [sub_statement]
+        % Microsoft managed extension
+    |   'for 'each '( [for_range_declaration] 'in [expression] ') [sub_statement]
+end define
+
+define for_init_statement
+    [init_statement]
+end define
+
+define for_range_declaration
+        [structured_binding]
+    |   [repeat attribute_specifier] [declaration_specifiers] [declarator] [repeat attribute_or_macro]
+end define
+
+define try_statement
+        'try [compound_statement] [NL] 
+        [repeat handler+]
+#ifdef GNU
+    |   '__try [compound_statement] [NL] 
+        [repeat microsoft_handler+]
+#endif
+end define
+
+define handler
+    'catch '( [exception_declaration] ') [compound_statement] [NL]
+end define
+
+#ifdef GNU
+define microsoft_handler
+        '__except '( [expression_list] ') [compound_statement] [NL]
+    |   '__finally [compound_statement] [NL]
+end define
+#endif
+
+define exception_declaration
+        '...
+    |   [repeat attribute_specifier] [type_specifiers] [declarator] [repeat attribute_or_macro]
+    |   [type_id] [repeat attribute_or_macro]
+end define
+
+% Assembler code 
+
+define asm_statement
+        [asm_] [repeat asm_qualifier] '( [macro_arguments] ') [repeat attribute_specifier] '; [NL]
+#ifdef GNU
+    |   [asm_] [repeat asm_qualifier] '{ [macro_arguments] '} [opt ';] [NL]
+    |   '__asm [repeat asm_token+] '; [NL]
+#endif
+end define
+
+define asm_
+        'asm | '__asm__ | '__asm
+end define
+
+define asm_qualifier
+        'volatile | 'inline | 'goto | '__volatile__ | '__volatile
+#ifdef MACROS
+    |   [identifier]
+#endif
+end define
+
+define asm_token
+#ifdef PREPROCESSOR
+        [preprocessor]
+    |
+#endif
+        [not ';] [not '{] [not '}] [token_or_key]
+end define
+
+
+% ===== Expressions =====
+
+define expression_list
+    [list expression+]
+end define
+
+define expression
+    [assignment_expression] [!]
+end define
+
+define assignment_expression
+        [throw_expression]
+    |   [yield_expression]
+    |   [conditional_expression] [opt assign_assignment_expression]
+end define
+
+define assign_assignment_expression
+    [assignment_operator] [initializer_clause]
+end define
+
+define assignment_operator
+        '= | '*= | '/= | '%= | '+= | '-= | '<<= | '&= | '^= | '|= 
+    |   '> [SPOFF] '>= [SPON]
+    |   'and_eq | 'or_eq | 'xor_eq
+end define
+
+define throw_expression
+    'throw [opt assignment_expression]
+end define
+
+define yield_expression
+    'co_yield [initializer_clause]
+end define
+
+define conditional_expression
+    [logical_OR_expression] [opt conditional_operation]
+end define
+
+define conditional_operation
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    '? [opt expression_list] ': [assignment_expression]
+end define
+
+define logical_OR_expression
+    [logical_AND_expression] [repeat OR_logical_AND_expression]
+end define
+
+define OR_logical_AND_expression
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [logical_OR_operator] 
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [logical_AND_expression]
+end define
+
+define logical_OR_operator
+    '|| | 'or
+end define
+
+define logical_AND_expression
+    [inclusive_OR_expression] [repeat AND_inclusive_OR_expression]
+end define
+
+define AND_inclusive_OR_expression
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [logical_AND_operator] 
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [inclusive_OR_expression]
+end define
+
+define logical_AND_operator
+    '&& | 'and
+end define
+
+define inclusive_OR_expression
+    [exclusive_OR_expression] [repeat OR_exclusive_OR_expression]
+end define
+
+define OR_exclusive_OR_expression
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [bit_OR_operator] 
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [exclusive_OR_expression]
+end define
+
+define bit_OR_operator
+    '| | 'bitor
+end define
+
+define exclusive_OR_expression
+    [AND_expression] [repeat exclusive_OR_AND_expression]
+end define
+
+define exclusive_OR_AND_expression
+    [bit_XOR_operator] [AND_expression]
+end define
+
+define bit_XOR_operator
+    '^ | 'xor
+end define
+
+define AND_expression
+    [equality_expression] [repeat AND_equality_expression]
+end define
+
+define AND_equality_expression
+    [bit_AND_operator] [equality_expression]
+end define
+
+define bit_AND_operator
+    '& | 'bitand
+end define
+
+define equality_expression
+    [relational_expression] [repeat equality_relational_expression]
+end define
+
+define equality_relational_expression
+    [equality_operator] [relational_expression]
+end define
+
+define equality_operator
+    '== | '!= | 'not_eq
+end define
+
+define relational_expression
+    [shift_expression] [repeat relational_shift_expression]
+end define
+
+define relational_shift_expression
+    [relational_operator] [shift_expression]
+end define
+
+define relational_operator
+    '<=> | '<= | '>= | '< | '>
+end define
+
+define shift_expression
+    [additive_expression] [repeat shift_additive_expression]
+end define
+
+define shift_additive_expression
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [shift_operator] 
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [additive_expression]
+end define
+
+define shift_operator
+    '<< | '> [SPOFF] '> [SPON]
+end define
+
+define additive_expression
+    [multiplicative_expression] [repeat add_subtract_multiplicative_expression]
+end define
+
+define add_subtract_multiplicative_expression
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [additive_operator] 
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [multiplicative_expression]
+end define
+
+define additive_operator
+    '+ | '-
+end define
+
+define multiplicative_expression
+    [member_pointer_expression] [repeat multiply_divide_expression]
+end define
+
+define multiply_divide_expression
+    [multiplicative_operator] [member_pointer_expression]
+end define
+
+define multiplicative_operator
+    '* | '/ | '%
+end define
+
+define member_pointer_expression
+    [cast_expression] [repeat member_pointer_operation]
+end define
+
+define member_pointer_operation
+    [SPOFF] [member_pointer_operator] [SPOFF] [cast_expression]
+end define
+
+define member_pointer_operator
+    '.* | '->*
+end define
+
+define cast_expression
+    [cast_expression_] [!]
+end define
+
+define cast_expression_
+        [cast_operator] [cast_expression]
+    |   [cast_operator] [braced_initializer]                    % C compound literal
+    |   [unary_expression]
+end define
+
+define cast_operator
+        '( [obvious_type_id] ')
+    |   '( [cast_type_id] ') [see cast_operand_start]
+end define
+
+% Types that couldn't be an expression
+define obvious_type_id
+        [repeat type_modifier] [obvious_type_specifier] [repeat type_modifier] [opt cast_abstract_declarator]
+    |   [repeat type_modifier+] [type_specifier] [repeat type_modifier] [opt cast_abstract_declarator]
+    |   [type_specifier] [repeat type_modifier+] [opt cast_abstract_declarator]
+    |   [type_specifier] [cast_abstract_declarator]
+#ifdef MACROS
+    |   [name_prefix_macro] [type_specifier] [repeat type_modifier] [opt cast_abstract_declarator]
+#endif
+end define
+
+define obvious_type_specifier
+        [simple_type_specifier]
+    |   [decltype_specifier]
+    |   [elaborated_type_specifier]
+    |   [typename_specifier]
+end define
+
+define cast_type_id
+    [qualified_type_name]
+end define
+
+define cast_abstract_declarator
+        [repeat pointer_operator+] [repeat array_dimension] [SPON]
+    |   [repeat pointer_operator] [SPON] [parenthesized_abstract_declarator] [repeat declarator_extension+]
+    |   [repeat array_dimension+]
+end define
+
+% What can follow (x) if x is a type - anything that could also be a binary operator or a subscript can't
+define cast_operand_start
+        [identifier] | [literal] | '~ | '! | '++ | '-- | ':: | 'not | 'compl
+    |   '( [not ')]
+    |   'this | 'new | 'delete | 'sizeof | 'alignof | 'typeid | 'noexcept | 'operator | 'co_await | 'throw
+    |   'static_cast | 'dynamic_cast | 'const_cast | 'reinterpret_cast | 'decltype | 'typename
+    |   [simple_type_word]
+    |   '{
+end define
+
+define unary_expression
+        [postfix_expression]
+    |   [unary_operator] [SPOFF] [cast_expression] [SPON]
+    |   [repeat sign+] [cast_expression]
+    |   [new_expression]
+    |   [delete_expression]
+    |   [sizeof_expression]
+    |   'co_await [SPON] [cast_expression]
+    |   'noexcept '( [expression_list] ')
+#ifdef GNU
+    |   '__extension__ [SPON] [cast_expression]
+#endif
+end define
+
+define unary_operator
+        '++ | '-- | '* | '! | '~ | 'not [SP] | 'compl [SP] | 'bitand [SP]
+    |   '& [not '&] | '&&                                       % && is a Gnu label address
+end define
+
+% These are separate because - -x and - --x need a space, while -1 doesn't
+define sign
+        '- [SPOFF] [not sign_or_decrement]
+    |   '+ [SPOFF] [not sign_or_decrement]
+    |   '- | '+
+end define
+
+define sign_or_decrement
+    '- | '-- | '+ | '++
+end define
+
+define sizeof_expression
+        'sizeof [SPOFF] '... '( [SPON] [identifier] ')
+    |   [sizeof_operator] [SPOFF] '( [SPON] [type_id] ') [not postfix_start]
+    |   [sizeof_operator] [unary_expression]
+end define
+
+define sizeof_operator
+        'sizeof [SPON] | 'alignof [SPON]
+#ifdef GNU
+    |   '__alignof__ [SPON] | '__alignof [SPON] | '_Alignof [SPON]
+#endif
+end define
+
+define postfix_start
+    '[ | '. | '-> | '(
+end define
+
+define new_expression
+        [opt global_qualifier] [new_operator] [SPON] [opt new_placement] [new_type] [opt new_initializer]
+end define
+
+define new_operator
+        'new
+#ifdef GNU
+    |   'ref 'new | 'gcnew [see new_type_start]                 % Microsoft managed extensions
+#endif
+end define
+
+define new_placement
+    '( [list argument+] ') [see new_type_start]
+end define
+
+define new_type_start
+    [identifier] | [declaration_keyword] | ':: | '( | 'volatile | [attribute_specifier]
+end define
+
+define new_type
+        '( [type_id] ')
+    |   [type_specifiers] [repeat pointer_operator] [repeat array_dimension]
+end define
+
+define new_initializer
+        [parenthesized_arguments]
+    |   [attached_initializer]
+end define
+
+define delete_expression
+    [opt global_qualifier] 'delete [SPON] [opt empty_brackets] [cast_expression]
+end define
+
+define postfix_expression
+    [primary_expression] [repeat postfix_extension] [!]
+end define
+
+define postfix_extension
+        [arguments_extension]
+    |   [field_access_extension]
+    |   [dereference_extension]
+    |   [subscript_extension]
+    |   [post_increment_decrement_operator]
+#ifdef PREPROCESSOR
+    |   [repeat preprocessor+] [see field_access_operator]      % builder chains with #ifs
+#endif
+#ifdef MACROS
+    |   [SPOFF] ':: [SPOFF] [accessed_member_name]              % VERSIONED (name)::f ()
+    |   [string_literal]                                        % FORMAT "..." 
+#endif
+end define
+
+define field_access_operator
+    '. | '->
+end define
+
+define arguments_extension
+    [parenthesized_arguments]
+end define
+
+define subscript_extension
+    [SPOFF] '[ [SPON] [list argument] ']
+end define
+
+define field_access_extension
+    '. [SPOFF] [opt template_space] [accessed_member_name]
+end define
+
+define dereference_extension
+    [SPOFF] '-> [SPOFF] [opt template_space] [accessed_member_name]
+end define
+
+define accessed_member_name
+        [opt global_qualifier] [expression_name_part] [repeat qualified_expression_name_part] [not '::]
+    |   [member_name]
+end define
+
+define post_increment_decrement_operator
+    [SPOFF] '++ [SPON] | [SPOFF] '-- [SPON]
+end define
+
+% Arguments can also be types or anything at all if the function turns out to be a macro
+
+define parenthesized_arguments
+        [SPOFF] '( [SPON] [list argument] 
+#ifdef PREPROCESSOR
+        [repeat preprocessor]
+#endif
+        ')
+#ifdef MACROS
+    |   [SPOFF] '( [SPON] [macro_arguments] ')
+#endif
+end define
+
+define argument
+    [argument_item] [!]
+end define
+
+define argument_item
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [argument_]
+end define
+
+define argument_
+        [initializer_clause_] [opt pack_expansion] [see argument_end]
+    |   [type_id] [opt pack_expansion] [see argument_end]
+#ifdef MACROS
+    |   [compound_statement] [see argument_end]                 % EXPECT_DEATH ({ ... }, "")
+#endif
+end define
+
+define argument_end
+        ', | ') | ']
+#ifdef PREPROCESSOR
+    |   [preprocessor_line]
+#endif
+end define
+
+define primary_expression
+        [literal]
+    |   'this [SPON]
+    |   [name_expression]
+    |   [parenthesized_expression]
+    |   [lambda_expression]
+    |   [cast_keyword] [SPOFF] '< [SPOFF] [type_id] [SPOFF] '> '( [SPON] [expression_list] ')
+    |   'typeid [SPOFF] '( [SPON] [typeid_operand] ')
+#ifdef MACROS
+    |   [cast_keyword] [SPOFF] '< [SPOFF] [type_id] [SPOFF] '> [SPON] [macro_call]              % static_cast <T> PARENTHESIZED (x)
+#endif
+    |   [type_construction]
+    |   [requires_expression]
+end define
+
+define cast_keyword
+    'static_cast | 'dynamic_cast | 'const_cast | 'reinterpret_cast
+end define
+
+define typeid_operand
+        [type_id] [see ')]
+    |   [expression_list]
+end define
+
+% A name in an expression, or a class type being constructed, e.g., Point {1, 2}
+
+define name_expression
+        [opt global_qualifier] [expression_name_part] [repeat qualified_expression_name_part] [not '::] [not_a_name_prefix] [opt attached_initializer]
+    |   [opt global_qualifier] [repeat name_qualifier] [operator_or_conversion_name]
+    |   [opt global_qualifier] [repeat name_qualifier+] [destructor_name]
+#ifdef MACROS
+    |   [name_prefix_macro] [name_expression]
+#endif
+end define
+
+#ifdef MACROS
+% Macros that stand for a namespace or qualifier, e.g.,  _STD move (x)
+define name_prefix_macro
+    [identifier] [see name_prefix_macro_follower]
+end define
+
+define name_prefix_macro_follower
+    [identifier] | [simple_type_word]
+end define
+
+define not_a_name_prefix
+    [not identifier] [not 'new]
+end define
+#else
+define not_a_name_prefix
+    [empty]
+end define
+#endif
+
+define operator_or_conversion_name
+        [operator_function_name]
+    |   [conversion_function_name]
+end define
+
+define expression_name_part
+    [not requires_body] [identifier] [opt expression_template_arguments] [!]
+end define
+
+define qualified_expression_name_part
+    [SPOFF] ':: [SPOFF] [opt template_space] [expression_name_part]
+end define
+
+define requires_body
+    'requires [opt requires_parameters] '{
+end define
+
+% Simple types being constructed, e.g., int (x), T::type {}, decltype (x) ()
+
+define type_construction
+        [constructed_type] [type_construction_arguments]
+    |   [decltype_specifier]                                    % decltype (x)::f ()
+end define
+
+define constructed_type
+        [simple_type_word]
+    |   [simple_type_specifier]
+    |   [typename_specifier]
+    |   [decltype_specifier]
+end define
+
+define type_construction_arguments
+    [parenthesized_arguments] | [attached_initializer]
+end define
+
+% Here a < could also be a comparison - see design note 1 above
+
+define expression_template_arguments
+        [SPOFF] '< [SPOFF] [list template_argument] [SPOFF] '> [SPON] [see template_arguments_follower]
+    |   [SPOFF] '< [SPOFF] [list simple_template_argument] [SPOFF] '> [SPON] [see template_arguments_possible_follower]
+end define
+
+define template_arguments_follower
+        ':: | ') | ', | '; | '> | '] | '} | '. | '== | '!= | '&& | '|| | '? | ': | '... | '= | '^ | '/ | '% | '| | '< | '++ | '--
+    |   '<= | '>= | '<< | 'and | 'or | '->
+    |   '{ | '( ')
+#ifdef PREPROCESSOR
+    |   [preprocessor_line]
+#endif
+end define
+
+define template_arguments_possible_follower
+        '( | '+ | '- | '* | '& | '[
+end define
+
+define simple_template_argument
+    [simple_template_argument_item] [!]
+end define
+
+define simple_template_argument_item
+#ifdef PREPROCESSOR
+    [repeat preprocessor]
+#endif
+    [simple_template_argument_]
+end define
+
+define simple_template_argument_
+        [type_id] [opt pack_expansion] [see template_argument_end]
+    |   [cast_expression] [repeat simple_template_argument_operation] [opt pack_expansion] [see template_argument_end]
+    |   [braced_initializer]
+end define
+
+define simple_template_argument_operation
+    [simple_template_argument_operator] [cast_expression]
+end define
+
+define parenthesized_expression
+        '( [expression_list] ')
+    |   [fold_expression]
+#ifdef GNU
+    |   '( [compound_statement] ')
+#endif
+end define
+
+% C++17 fold expressions, e.g., (args + ...)  (... && args)  (0 + ... + args)
+
+define fold_expression
+        '( '... [SP] [fold_operator] [cast_expression] ')
+    |   '( [cast_expression] [fold_operator] [SP] '... [opt fold_operation] ')
+end define
+
+define fold_operation
+    [SP] [fold_operator] [cast_expression]
+end define
+
+define fold_operator
+        '&& | '|| | ', | '+ | '- | '* | '/ | '% | '^ | '& | '| | '<< | '> '> | '== | '!= | '<= | '>= | '< | '>
+    |   '.* | '->* | 'and | 'or
+    |   [assignment_operator]
+end define
+
+
+% ===== Lambda expressions =====
+
+define lambda_expression
+    '[ [lambda_captures] '] [opt lambda_template_parameters] [repeat attribute_specifier] [opt lambda_parameters] [repeat lambda_qualifier] [compound_statement]
+end define
+
+define lambda_captures
+    [list lambda_capture]
+end define
+
+define lambda_capture
+        [opt capture_by_reference] [opt pack_declarator] [identifier_or_this] [opt pack_expansion] [opt initialization]
+    |   '= | '&
+end define
+
+define capture_by_reference
+    '& [SPOFF] | '* [SPOFF]
+end define
+
+define identifier_or_this
+    [identifier] | 'this [SPON]
+end define
+
+define lambda_template_parameters
+    [SPOFF] '< [SPOFF] [list template_parameter+] [SPOFF] '> [SPON] [opt requires_clause]
+end define
+
+define lambda_parameters
+    [SPOFF] '( [SPON] [parameter_declaration_clause] ')
+end define
+
+define lambda_qualifier
+        'mutable | 'constexpr | 'consteval | 'static
+    |   [noexcept_specifier]
+    |   'throw '( [list exception_type] ')
+    |   [trailing_return_type]
+    |   [requires_clause]
+    |   [attribute_specifier]
+#ifdef MACROS
+    |   [upperid] [opt lambda_macro_arguments]
+#endif
+end define
+
+define lambda_macro_arguments
+    '( [macro_arguments] ')
+end define
+
+
+% ===== Literals =====
+
+define literal
+    [constant] | [string_literal]
+end define
+
+define constant
+    [constant_] [SPON] [opt constant_separator]
+end define
+
+% 1_km .value () and 0 ... are not 1_km.value () and 0...
+define constant_separator
+    [see dot_or_dots] [SP]
+end define
+
+define dot_or_dots
+    '. | '...
+end define
+
+define constant_
+        [integer_constant]
+    |   [floating_constant]
+    |   [character_constant]
+    |   [boolean_constant]
+    |   [pointer_constant]
+end define
+
+define integer_constant
+    [number] | [hexnumber] | [binnumber] | [suffixednumber] | [separatednumber]
+end define
+
+define floating_constant
+    [floatingnumber] | [SP] [dotfloatingnumber] | [hexfloatnumber]
+end define
+
+define character_constant
+    [charlit] | [prefixedcharlit] | [suffixedcharlit]
+end define
+
+define boolean_constant
+    'true | 'false
+end define
+
+define pointer_constant
+    'nullptr
+end define
+
+define string_literal
+    [string_unit] [repeat string_literal_unit]                  % Includes implicit concatenation
+end define
+
+define string_unit
+        [stringlit] [SPON]
+    |   [prefixedstringlit] [SPON]
+    |   [suffixedstringlit] [SPON]
+    |   [rawstringlit] [SPON]
+end define
+
+define string_literal_unit
+        [string_unit]
+#ifdef PREPROCESSOR
+    |   [preprocessor]
+#endif
+#ifdef MACROS
+    |   [identifier] [opt string_macro_arguments]          % "%" PRIu64 "\n"
+#endif
+end define
+
+define string_macro_arguments
+    '( [macro_arguments] ')
+end define
+
+
+% ===== Macro Extensions =====
+
+define token_or_key
+    [token] | [key]
+end define
+
+define macro_arguments
+    [repeat macro_argument]
+end define
+
+define macro_argument
+#ifdef PREPROCESSOR
+        [preprocessor]
+    |
+#endif
+        '( [macro_arguments] ')
+    |   '{ [macro_arguments] '}
+    |   [not '(] [not ')] [not '{] [not '}] [token_or_key]
+end define
+
+define macro_name
+    [identifier]
+end define
+
+define macro_call
+    [macro_name] [SPOFF] '( [SPON] [macro_arguments] ')
+end define
+
+#ifdef MACROS
+% Macros that stand alone, with no semicolon.  Without the lookahead, these would be taken to be part 
+% of the declaration that follows, for example  Q_PROPERTY (int x READ x)  void f ();
+
+define standalone_macro
+        [known_standalone_macro] [opt ';] [NL]
+    |   [not 'MIDL_INTERFACE] [upperid] [SPOFF] '( [SPON] [macro_arguments] ') [see standalone_macro_follower] [NL]
+end define
+
+define standalone_macro_declaration
+    [not macro_typed_declaration] [standalone_macro]
+end define
+
+define macro_typed_declaration
+    [macro_call] [identifier] [macro_typed_declaration_end]
+end define
+
+define macro_typed_declaration_end
+    '[ | '; | '= | ',
+end define
+
+define standalone_macro_follower
+        [declaration_keyword] | [identifier] | '~ | 'template | 'using | 'namespace | '} 
+    |   'public | 'protected | 'private | 'if | 'for | 'while | 'do | 'switch | 'return | 'try | 'this
+    |   'break | 'continue | 'delete | 'goto | 'static_assert
+#ifdef PREPROCESSOR
+    |   [preprocessor_line]
+#endif
+end define
+
+define known_standalone_macro
+        'Q_OBJECT | 'Q_GADGET | 'Q_NAMESPACE | 'QT_BEGIN_NAMESPACE | 'QT_END_NAMESPACE | 'QT_BEGIN_HEADER | 'QT_END_HEADER
+end define
+
+define macro_declaration_or_statement
+        % e.g., FOR_EACH (x, list) { ... }   forever { ... }   TRY { ... } catch (E &e) { ... }
+        [macro_name] [repeat macro_block_arguments] [compound_statement] [NL] 
+            [repeat handler] [opt else_statement] [opt ';]
+        % e.g., TEST_CLASS (name) { public: ... };
+    |   [macro_call] [opt base_clause] [class_body] [opt ';] [NL]
+        % e.g., BENCHMARK (f)->Arg (1);
+    |   [macro_call] [postfix_extension] [repeat postfix_extension] '; [NL]
+        % e.g., DECLARE_THING (x) ATTRIBUTE;    PARAM (x) = 1;
+    |   [macro_call] [repeat function_qualifier_macro] [opt macro_initialization] '; [NL]
+        % e.g., DECLARE_THING (x)   END_MAP ()
+    |   [macro_call] [NL]
+        % e.g., BEGIN_NAMESPACE   
+    |   [upperid] [opt ';] [NL]
+    |   [identifier] [see bare_macro_follower] [opt ';] [NL]
+    |   [identifier] [not token_or_key] [NL]                    % at end of file
+end define
+
+define macro_block_arguments
+    [SPOFF] '( [SPON] [macro_arguments] ') 
+end define
+
+% e.g., CHECKED_IF (x) return true; else return false;
+define macro_if_statement
+    [see upperid] [macro_call] [IN][NL] [not '{] [not ';] [simple_statement] [EX] [else_statement]
+end define
+
+define macro_initialization
+    '= [initializer_clause] [see ';]
+end define
+
+define bare_macro_follower
+        '; | '} | [declaration_keyword] | 'namespace | 'using | 'template | 'public | 'private | 'protected
+    |   'if | 'for | 'while | 'do | 'switch | 'return | 'try | 'this | 'break | 'continue | 'goto | 'throw
+    |   'static_assert | '~ | '[ | ':: | '{ | [cast_keyword]
+#ifdef PREPROCESSOR
+    |   [preprocessor_line]
+#endif
+end define
+
+% e.g., Q_EMIT this->changed (x);
+define macro_prefixed_statement
+        [identifier] [see macro_prefixed_start] [expression_list] '; [NL]
+    |   [identifier] [jump_statement]
+end define
+
+define macro_prefixed_start
+    [identifier] | 'this | '( | 'new | 'delete | ':: | '* | 'co_await
+end define
+#endif
+
+
+% ===== Robustness Extensions =====
+
+define unknown_declaration_or_statement
+    [repeat unknown_item+] [semi_or_end_scope]
+end define
+
+define semi_or_end_scope
+        [semi]
+    |   [see '}] [NL]
+end define
+
+define unknown_item
+#ifdef PREPROCESSOR
+        [preprocessor]
+    |
+#endif
+        '{ [repeat unknown_item_or_semi] '}
+    |   [not ';] [not '{] [not '}] [token_or_key]
+end define
+
+define unknown_item_or_semi
+        [unknown_item]
+    |   [semi]
+end define
+
+% ===== END =====

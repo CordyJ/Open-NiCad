@@ -1,0 +1,42 @@
+% NiCad literal renaming for C++
+% Based on the NiCad C literal renaming by Jim Cordy
+% Author: Imran Rahman Ifty
+% Khulna University, January 2027
+
+rule renameLiterals
+    replace $ [literal]
+        L [literal]
+    by
+        L [renameIntegerConstants]
+          [renameFloatConstants]
+          [renameCharConstants]
+          [renameStringConstants]
+end rule
+
+function renameIntegerConstants
+    replace [literal]
+        _ [integer_constant]
+    by
+        '1
+end function
+
+function renameFloatConstants
+    replace [literal]
+        _ [floating_constant]
+    by
+        1.0
+end function
+
+function renameCharConstants
+    replace [literal]
+        _ [character_constant]
+    by
+        ''x'
+end function
+
+function renameStringConstants
+    replace [literal]
+        _ [string_literal]
+    by
+        '"x"
+end function
